@@ -116,6 +116,132 @@ function Get-AntigravityProcesses {
     }
 }
 
+function Ensure-DetachedLauncherType {
+    if ('AgyDetachedLauncher' -as [type]) {
+        return
+    }
+    $cs = @'
+using System;
+using System.Runtime.InteropServices;
+
+public static class AgyDetachedLauncher {
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    public struct STARTUPINFO {
+        public int cb;
+        public string lpReserved;
+        public string lpDesktop;
+        public string lpTitle;
+        public int dwX, dwY, dwXSize, dwYSize, dwXCountChars, dwYCountChars, dwFillAttribute, dwFlags;
+        public short wShowWindow, cbReserved2;
+        public IntPtr lpReserved2, hStdInput, hStdOutput, hStdError;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    public struct PROCESS_INFORMATION {
+        public IntPtr hProcess;
+        public IntPtr hThread;
+        public int dwProcessId;
+        public int dwThreadId;
+    }
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    public static extern bool CreateProcess(
+        string lpApplicationName,
+        string lpCommandLine,
+        IntPtr lpProcessAttributes,
+        IntPtr lpThreadAttributes,
+        bool bInheritHandles,
+        uint dwCreationFlags,
+        IntPtr lpEnvironment,
+        string lpCurrentDirectory,
+        ref STARTUPINFO lpStartupInfo,
+        out PROCESS_INFORMATION lpProcessInformation);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool CloseHandle(IntPtr hObject);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern uint WaitForSingleObject(IntPtr hHandle, uint dwMilliseconds);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool GetExitCodeProcess(IntPtr hProcess, out uint lpExitCode);
+
+    public static int LaunchAndWait(string exePath, string args, string workDir, uint creationFlags, short showWindow, int waitMs) {
+        STARTUPINFO si = new STARTUPINFO();
+        si.cb = Marshal.SizeOf(si);
+        si.dwFlags = 0x00000001; // STARTF_USESHOWWINDOW
+        si.wShowWindow = showWindow;
+        PROCESS_INFORMATION pi;
+        uint breakawayFlags = creationFlags | 0x01000000; // + CREATE_BREAKAWAY_FROM_JOB
+        string cmdLine = string.IsNullOrEmpty(args) ? ("\"" + exePath + "\"") : ("\"" + exePath + "\" " + args);
+
+        bool ok = CreateProcess(exePath, cmdLine, IntPtr.Zero, IntPtr.Zero, false, breakawayFlags, IntPtr.Zero, workDir, ref si, out pi);
+        if (!ok && Marshal.GetLastWin32Error() == 5) {
+            ok = CreateProcess(exePath, cmdLine, IntPtr.Zero, IntPtr.Zero, false, creationFlags, IntPtr.Zero, workDir, ref si, out pi);
+        }
+        if (!ok) {
+            return -Marshal.GetLastWin32Error();
+        }
+        if (waitMs > 0) {
+            WaitForSingleObject(pi.hProcess, (uint)waitMs);
+            uint exitCode = 0;
+            GetExitCodeProcess(pi.hProcess, out exitCode);
+        }
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        return pi.dwProcessId;
+    }
+}
+'@
+    Add-Type -TypeDefinition $cs
+}
+
+function Start-DetachedGuiProcess([string]$ExePath, [string]$WorkDir) {
+    Ensure-DetachedLauncherType
+
+    # 通过无控制台的 GUI 进程 wscript.exe 作为中间跳板启动，
+    # 防止 Electron/Chromium 调用 AttachConsole(ATTACH_PARENT_PROCESS) 重新绑定到当前 bat 控制台。
+    $wscriptExe = Join-Path $env:SystemRoot 'System32\wscript.exe'
+    if (Test-Path $wscriptExe) {
+        if (-not (Test-Path $BackupDir)) {
+            New-Item -ItemType Directory -Path $BackupDir -Force | Out-Null
+        }
+        $vbsFile = Join-Path $BackupDir '_launch_agy.vbs'
+        $vbsCode = @(
+            'Set sh = CreateObject("WScript.Shell")',
+            'sh.CurrentDirectory = WScript.Arguments(1)',
+            'sh.Run """" & WScript.Arguments(0) & """", 1, False'
+        ) -join "`r`n"
+        [System.IO.File]::WriteAllText($vbsFile, $vbsCode, [System.Text.Encoding]::ASCII)
+        try {
+            $vbsArgs = "//B //Nologo `"$vbsFile`" `"$ExePath`" `"$WorkDir`""
+            # DETACHED_PROCESS (0x8) | CREATE_NEW_PROCESS_GROUP (0x200)
+            $pidRes = [AgyDetachedLauncher]::LaunchAndWait($wscriptExe, $vbsArgs, $WorkDir, 0x00000208, 0, 5000)
+            if ($pidRes -gt 0) {
+                return $true
+            }
+        } finally {
+            Start-Sleep -Milliseconds 150
+            Remove-Item -LiteralPath $vbsFile -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    # 兜底方案：通过独立隐藏控制台的 PowerShell 跳板进程启动并立即退出
+    $psExe = Join-Path $PSHOME 'powershell.exe'
+    $env:AGY_LAUNCH_EXE = $ExePath
+    $env:AGY_LAUNCH_DIR = $WorkDir
+    $relayScript = @'
+$psi = New-Object System.Diagnostics.ProcessStartInfo
+$psi.FileName = $env:AGY_LAUNCH_EXE
+$psi.WorkingDirectory = $env:AGY_LAUNCH_DIR
+$psi.UseShellExecute = $false
+[System.Diagnostics.Process]::Start($psi) | Out-Null
+'@
+    $enc = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($relayScript))
+    # CREATE_NEW_CONSOLE (0x10) | CREATE_NEW_PROCESS_GROUP (0x200)
+    $fallbackRes = [AgyDetachedLauncher]::LaunchAndWait($psExe, "-NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand $enc", $WorkDir, 0x00000210, 0, 5000)
+    Remove-Item Env:AGY_LAUNCH_EXE, Env:AGY_LAUNCH_DIR -ErrorAction SilentlyContinue
+    return ($fallbackRes -gt 0)
+}
+
 function Restart-AntigravityClient {
     $running = @(Get-AntigravityProcesses)
     $exePath = $DefaultExePath
@@ -141,9 +267,21 @@ function Restart-AntigravityClient {
         return
     }
 
-    Write-Host "正在重新启动反重力客户端..." -ForegroundColor Cyan
-    Start-Process -FilePath $exePath -WorkingDirectory (Split-Path $exePath -Parent)
-    Write-Host "反重力客户端已重新启动，配置已生效！" -ForegroundColor Green
+    Write-Host "正在独立后台重新启动反重力客户端..." -ForegroundColor Cyan
+    $workDir = Split-Path $exePath -Parent
+    $ok = Start-DetachedGuiProcess $exePath $workDir
+    if ($ok) {
+        Start-Sleep -Milliseconds 600
+        Write-Host "反重力客户端已独立重新启动，关闭本窗口不会影响客户端运行！" -ForegroundColor Green
+    } else {
+        Write-Host "[警告] 独立启动失败，请手动重新打开反重力客户端。" -ForegroundColor Yellow
+    }
+}
+
+function Remove-TempPsScript {
+    if ($PSCommandPath -and (Test-Path $PSCommandPath)) {
+        Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
+    }
 }
 
 try {
@@ -227,11 +365,10 @@ try {
         Write-Host "注意：您需要自行彻底退出并重新启动反重力客户端，否则修改不会生效！" -ForegroundColor Yellow
     }
 
+    Remove-TempPsScript
     Write-Host ""
     Read-Host "操作完成，按回车键退出" | Out-Null
 }
 finally {
-    if ($PSCommandPath -and (Test-Path $PSCommandPath)) {
-        Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
-    }
+    Remove-TempPsScript
 }
